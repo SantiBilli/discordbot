@@ -1,6 +1,7 @@
 """Resolve song names and individual YouTube or Spotify track links."""
 import asyncio
 import re
+import tempfile
 from html.parser import HTMLParser
 from urllib.parse import parse_qs, urlencode, urlparse
 
@@ -84,7 +85,8 @@ async def spotify_search_terms(url: str) -> str:
 
 def extract(query: str) -> dict:
     options = {
-        "format": "bestaudio/best", "noplaylist": True, "playlist_items": "1",
+        "format": "bestaudio/best", "check_formats": "selected",
+        "paths": {"temp": tempfile.gettempdir()}, "noplaylist": True, "playlist_items": "1",
         "quiet": True, "no_warnings": True, "socket_timeout": 15,
         "retries": 2, "extractor_retries": 2,
         "js_runtimes": {"deno": {}},

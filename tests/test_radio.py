@@ -353,7 +353,7 @@ class RadioPlayerTests(unittest.IsolatedAsyncioTestCase):
             await self.wait_for(lambda: resolver.await_count == 1)
             await asyncio.sleep(0.04)
             self.voice.disconnect.assert_not_awaited()
-            player.set_radio(None)
+            player.disable_radio()
             await self.wait_for(lambda: player.worker.done())
             self.voice.disconnect.assert_awaited_once()
 
@@ -374,7 +374,7 @@ class RadioPlayerTests(unittest.IsolatedAsyncioTestCase):
             self.assertIs(bot.players[123], player)
             self.assertEqual(RadioStore(self.store.path).get(123), CONFIG)
 
-    async def test_station_change_preserves_current_song_and_queue(self):
+    async def test_station_change_cancels_current_song_and_clears_older_requests(self):
         replacement = {"link": "https://radio.garden/listen/another-radio/WXYZ5678", "title": "Another Radio"}
         self.store.set(123, CONFIG)
         with patch.object(bot, "get_station", new=AsyncMock(return_value=replacement)), \
@@ -385,12 +385,51 @@ class RadioPlayerTests(unittest.IsolatedAsyncioTestCase):
             await self.wait_for(lambda: resolver.await_count == 1)
             current = player.current
             await bot.radio_command.callback(self.ctx, value=replacement["link"])
-            self.assertIs(player.current, current)
-            self.assertFalse(current.cancelled())
-            self.assertEqual(player.queue.qsize(), 1)
+            await asyncio.wait_for(player.queue.join(), 1)
+            await self.wait_for(lambda: player.current_kind == "radio")
+            self.assertTrue(current.cancelled())
+            self.assertTrue(player.queue.empty())
+            resolver.assert_awaited_once_with("first")
             self.assertEqual(player.radio["title"], "Another Radio")
-            self.assertEqual(player.radio_status, "pausada por canciones")
             self.assertEqual(RadioStore(self.store.path).get(123)["link"], replacement["link"])
+
+    async def test_play_after_station_request_survives_slow_station_lookup(self):
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def station(link):
+            started.set()
+            await release.wait()
+            return {"link": link, "title": "Test Radio"}
+
+        with patch.object(bot, "get_station", side_effect=station), \
+                patch.object(bot, "resolve", side_effect=blocked_stream) as resolve:
+            player = self.player()
+            await bot.play_command.callback(self.ctx, query="older")
+            await self.wait_for(lambda: resolve.await_count == 1)
+            await bot.play_command.callback(self.ctx, query="also older")
+            request = asyncio.create_task(bot.radio_command.callback(self.ctx, value=LINK))
+            await asyncio.wait_for(started.wait(), 1)
+            await bot.play_command.callback(self.ctx, query="newer")
+            release.set()
+            await request
+            await self.wait_for(lambda: resolve.await_count == 2)
+            self.assertEqual([args.args[0] for args in resolve.await_args_list], ["older", "newer"])
+            self.assertTrue(player.queue.empty())
+
+    async def test_switch_to_radio_stops_playing_audio_and_removes_pending_songs(self):
+        with patch.object(bot, "get_station", new=AsyncMock(return_value={"link": LINK, "title": "Test Radio"})), \
+                patch.object(bot, "resolve", new=AsyncMock(return_value={"title": "First", "url": "audio"})) as resolve, \
+                patch.object(bot, "SongAudio") as audio:
+            player = self.player(radio_config=None)
+            await bot.play_command.callback(self.ctx, query="first")
+            await self.wait_for(lambda: self.voice.play.called)
+            await bot.play_command.callback(self.ctx, query="second")
+            await bot.radio_command.callback(self.ctx, value=LINK)
+            await asyncio.wait_for(player.queue.join(), 1)
+            await self.wait_for(lambda: player.current_kind == "radio")
+            resolve.assert_awaited_once_with("first")
+            self.voice.stop.assert_called()
+            audio.return_value.cleanup.assert_called()
 
     async def test_transient_voice_failure_recovers_without_losing_radio(self):
         self.store.set(123, CONFIG)

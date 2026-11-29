@@ -303,7 +303,7 @@ class PlaybackNicknameTests(unittest.IsolatedAsyncioTestCase):
         config = {"title": "Test Radio", "link": "https://radio.garden/listen/test/ABCD1234"}
         with patch.object(bot, "resolve_stream", new=AsyncMock(return_value="https://station.example/live")), \
                 patch.object(bot, "resolve", new=AsyncMock(return_value={"title": "Actual Song", "url": "https://example.test/audio"})), \
-                patch.object(bot.discord, "FFmpegPCMAudio"):
+                patch.object(bot.discord, "FFmpegPCMAudio"), patch.object(bot, "SongAudio"):
             self.player = bot.Player(self.guild, self.voice, radio=config)
             await wait_for(lambda: self.manager.applied.get(123) == "📻 Test Radio")
             self.player.enqueue("song", self.channel)
@@ -311,7 +311,7 @@ class PlaybackNicknameTests(unittest.IsolatedAsyncioTestCase):
             callbacks[1](None)
             await wait_for(lambda: len(callbacks) == 3 and self.manager.applied.get(123) == "📻 Test Radio")
             self.assertEqual(self.store.entries["123"], "Mi bot")
-            self.player.set_radio(None)
+            self.player.disable_radio()
             await wait_for(lambda: not self.manager.pending and not self.store.entries)
             self.assertEqual(self.member.edit.await_args.kwargs["nick"], "Mi bot")
 
@@ -324,11 +324,12 @@ class PlaybackNicknameTests(unittest.IsolatedAsyncioTestCase):
 
         self.member.edit.side_effect = edit
         with patch.object(bot, "resolve", new=AsyncMock(return_value={"title": "Song", "url": "https://example.test/audio"})), \
-                patch.object(bot.discord, "FFmpegPCMAudio"):
+                patch.object(bot, "SongAudio"):
             self.player = bot.Player(self.guild, self.voice)
             bot.players[123] = self.player
             self.player.enqueue("song", self.channel)
             await asyncio.wait_for(started.wait(), 1)
+            await wait_for(lambda: self.voice.play.called)
             self.voice.play.assert_called_once()
             ctx = SimpleNamespace(guild=self.guild, voice_client=self.voice, send=AsyncMock(),
                                   author=SimpleNamespace(voice=SimpleNamespace(channel=self.voice.channel)))
@@ -342,7 +343,7 @@ class PlaybackNicknameTests(unittest.IsolatedAsyncioTestCase):
         callbacks = []
         self.voice.play.side_effect = lambda source, after: callbacks.append(after)
         with patch.object(bot, "resolve", new=AsyncMock(return_value={"title": "Song", "url": "https://example.test/audio"})), \
-                patch.object(bot.discord, "FFmpegPCMAudio"):
+                patch.object(bot, "SongAudio"):
             self.player = bot.Player(self.guild, self.voice)
             self.player.enqueue("song", self.channel)
             await wait_for(lambda: len(callbacks) == 1 and 123 in self.manager.failures)

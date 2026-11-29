@@ -108,7 +108,7 @@ either documentation language.
 | Command | Behavior |
 | --- | --- |
 | `!play <title or link>` | Search for a song by name or play an individual YouTube or Spotify track link. You can also use `!p`. |
-| `!radio <Radio Garden station URL>` | Enable radio or change the background station while keeping queued songs. |
+| `!radio <Radio Garden station URL>` | Switch to the station, stop the current song, and clear earlier requests. |
 | `!radio estado` or `!radio` | Show the station and playback/recovery status. |
 | `!radio off` | Disable radio and keep the music queue. |
 | `!skip` | Skip a song, including one still being resolved. Continuous radio cannot be skipped. |

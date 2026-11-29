@@ -6,7 +6,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import bot
-from media import normalize_link, parse_track, resolve
+import yt_dlp
+from media import extract, normalize_link, parse_track, resolve
 
 
 class LinkTests(unittest.TestCase):
@@ -27,6 +28,18 @@ class LinkTests(unittest.TestCase):
 
 
 class TrackResolutionTests(unittest.IsolatedAsyncioTestCase):
+    def test_selects_a_playable_alternate_format(self):
+        formats = [{"format_id": str(rate), "url": f"https://example.test/{rate}.m4a",
+                    "abr": rate, "vcodec": "none", "acodec": "aac"} for rate in (96, 192)]
+
+        def extract_fixture(ydl, query, *, download):
+            return ydl.process_ie_result({"id": "song", "title": "Song", "formats": formats,
+                                          "extractor": "fixture", "extractor_key": "Fixture"}, download=False)
+
+        with patch.object(yt_dlp.YoutubeDL, "extract_info", new=extract_fixture), \
+                patch.object(yt_dlp.YoutubeDL, "dl", side_effect=lambda path, f, test: (f["abr"] == 96, True)):
+            self.assertEqual(extract("fixture")["format_id"], "96")
+
     async def test_searches_song_names_as_text(self):
         for title, encoded in [(" De música ligera ", "De+m%C3%BAsica+ligera"),
                                ("AC/DC - Back In Black", "AC%2FDC+-+Back+In+Black"),
@@ -181,12 +194,31 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
     async def test_completion_advances_and_cleans_audio(self):
         info = {"title": "Song", "url": "https://example.test/audio"}
         self.voice.play.side_effect = lambda source, after: after(None)
-        with patch.object(bot, "resolve", new=AsyncMock(return_value=info)), patch.object(bot.discord, "FFmpegPCMAudio") as audio:
+        with patch.object(bot, "resolve", new=AsyncMock(return_value=info)), patch.object(bot, "SongAudio") as audio:
             self.player.queue.put_nowait(("first", self.channel))
             self.player.queue.put_nowait(("second", self.channel))
             await asyncio.wait_for(self.player.queue.join(), 2)
             self.assertEqual(self.voice.play.call_count, 2)
             self.assertEqual(audio.return_value.cleanup.call_count, 2)
+
+    async def test_empty_audio_does_not_announce_playback(self):
+        info = {"title": "Song", "url": "https://example.test/audio"}
+        self.voice.play.side_effect = lambda source, after: after(None)
+        with patch.object(bot, "resolve", new=AsyncMock(return_value=info)), \
+                patch.object(bot.discord.FFmpegPCMAudio, "_spawn_process"), \
+                patch.object(bot.discord.FFmpegPCMAudio, "read", return_value=b""):
+            self.player.enqueue("song", self.channel)
+            await asyncio.wait_for(self.player.queue.join(), 2)
+            self.voice.play.assert_not_called()
+            self.assertIn("No pude reproducir", self.channel.send.await_args.args[0])
+
+    def test_first_decoded_frame_reaches_discord_exactly_once(self):
+        with patch.object(bot.discord.FFmpegPCMAudio, "_spawn_process"), \
+                patch.object(bot.discord.FFmpegPCMAudio, "read", side_effect=[b"first", b"second"]):
+            source = bot.SongAudio("song")
+            source.prepare()
+            self.assertEqual(source.read(), b"first")
+            self.assertEqual(source.read(), b"second")
 
 
 if __name__ == "__main__":

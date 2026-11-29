@@ -85,10 +85,43 @@ class PlaybackQueue(asyncio.Queue):
     def __init__(self, wake, **kwargs):
         super().__init__(**kwargs)
         self.wake = wake
+        self.last_dequeued = 0
+
+    @property
+    def last_enqueued(self):
+        return self.last_dequeued + self.qsize()
 
     def put_nowait(self, item):
         super().put_nowait(item)
         self.wake.set()
+
+    def get_nowait(self):
+        item = super().get_nowait()
+        self.last_dequeued += 1
+        return item
+
+    def discard_through(self, position):
+        while self.last_dequeued < position:
+            self.get_nowait()
+            self.task_done()
+
+
+class SongAudio(discord.FFmpegPCMAudio):
+    """Keep the first decoded frame for Discord after checking that audio opened."""
+
+    _first_frame = None
+
+    def prepare(self):
+        self._first_frame = super().read()
+        if not self._first_frame:
+            raise ValueError("La fuente no devolvió audio.")
+
+    def read(self):
+        if self._first_frame is None:
+            return super().read()
+        frame = self._first_frame
+        self._first_frame = None
+        return frame
 
 
 class Player:
@@ -120,11 +153,21 @@ class Player:
         self.queue.put_nowait((link, channel))
         self.interrupt_radio()
 
-    def set_radio(self, config, channel=None):
+    def disable_radio(self):
+        self.radio = None
+        self.radio_channel = None
+        self.radio_status = "desactivada"
+        self.interrupt_radio()
+
+    def switch_to_radio(self, config, channel, replace_through):
         self.radio = config
         self.radio_channel = channel
-        self.radio_status = ("pausada por canciones" if self.current_kind == "track" else "conectando") if config else "desactivada"
-        self.interrupt_radio()
+        keep_current_song = self.current_kind == "track" and self.queue.last_dequeued > replace_through
+        self.radio_status = "pausada por canciones" if keep_current_song else "conectando"
+        self.queue.discard_through(replace_through)
+        if self.current and not keep_current_song:
+            self.current.cancel()
+        self.wake.set()
 
     async def ensure_voice(self):
         if self.closing:
@@ -172,9 +215,12 @@ class Player:
             if live:
                 before += " -reconnect_at_eof 1 -reconnect_on_network_error 1 -reconnect_on_http_error 5xx"
                 before += " -protocol_whitelist http,https,tcp,tls,crypto"
+            source_type = discord.FFmpegPCMAudio if live else SongAudio
             with open(os.devnull, "wb") as stderr:
-                source = discord.FFmpegPCMAudio(info["url"], before_options=before,
-                                               options="-vn -loglevel error", stderr=stderr)
+                source = source_type(info["url"], before_options=before,
+                                     options="-vn -loglevel error", stderr=stderr)
+            if not live:
+                await asyncio.wait_for(asyncio.to_thread(source.prepare), timeout=25)
             voice.play(source, after=after)
             nicknames.show(self.guild, info.get("title"), radio=live)
             if live:
@@ -285,9 +331,7 @@ class Player:
         self.worker.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await self.worker
-        while not self.queue.empty():
-            self.queue.get_nowait()
-            self.queue.task_done()
+        self.queue.discard_through(self.queue.last_enqueued)
         if disconnect and self.voice:
             await self.voice.disconnect(force=True)
 
@@ -363,7 +407,7 @@ async def radio_command(ctx, *, value: str = "estado"):
             radio_store.remove(ctx.guild.id)
             player = players.get(ctx.guild.id)
             if player:
-                player.set_radio(None)
+                player.disable_radio()
             else:
                 nicknames.restore(ctx.guild)
             await ctx.send("📻 Radio desactivada. La cola de canciones continúa; no retomaré la radio al reiniciar.")
@@ -374,6 +418,9 @@ async def radio_command(ctx, *, value: str = "estado"):
         voice_channel = author_channel(ctx)
         check_permissions(voice_channel, ctx.guild)
         request = radio_requests[ctx.guild.id] = radio_requests.get(ctx.guild.id, 0) + 1
+        # A song requested while the station lookup runs belongs to the new queue.
+        previous_player = players.get(ctx.guild.id)
+        replace_through = previous_player.queue.last_enqueued if previous_player else 0
     station = await get_station(link)
     async with locks.setdefault(ctx.guild.id, asyncio.Lock()):
         if radio_requests.get(ctx.guild.id) != request:
@@ -385,11 +432,11 @@ async def radio_command(ctx, *, value: str = "estado"):
         radio_store.set(ctx.guild.id, config)
         player = players.get(ctx.guild.id)
         if player:
-            player.set_radio(config, ctx.channel)
+            player.switch_to_radio(config, ctx.channel, replace_through if player is previous_player else 0)
         else:
             players[ctx.guild.id] = Player(ctx.guild, ctx.voice_client, radio=config, radio_channel=ctx.channel)
         title = discord.utils.escape_markdown(station["title"])
-        await ctx.send(f"📻 Radio 24/7 activada: **{title}**. Me quedo conectado aunque el canal quede vacío; la radio vuelve al terminar la cola.\n{station['link']}")
+        await ctx.send(f"📻 Radio 24/7 activada: **{title}**. La emisora reemplaza los pedidos anteriores.\n{station['link']}")
 
 
 @bot.command(name="skip")
@@ -426,7 +473,7 @@ async def stop_command(ctx):
 
 @bot.command(name="help", aliases=["ayuda"])
 async def help_command(ctx):
-    await ctx.send("🎧 **AstraMusic**\n`!play <título o enlace>` (alias `!p`) — busca una canción por nombre o reproduce un enlace de YouTube o Spotify. Ejemplo: `!play De música ligera`.\n`!radio <enlace de Radio Garden>` — radio 24/7 de fondo; vuelve al terminar la cola.\n`!radio estado` — emisora y estado.\n`!radio off` — desactiva la radio y conserva la cola.\n`!skip` — siguiente canción.\n`!stop` — desactiva la radio, vacía la cola y desconecta.\nSpotify busca una coincidencia en YouTube; solo canciones individuales. Sin radio, me desconecto tras 2 minutos sin música.")
+    await ctx.send("🎧 **AstraMusic**\n`!play <título o enlace>` (alias `!p`) — busca una canción por nombre o reproduce un enlace de YouTube o Spotify. Ejemplo: `!play De música ligera`.\n`!radio <enlace de Radio Garden>` — pasa a la emisora y vacía los pedidos anteriores. La radio vuelve al terminar las canciones nuevas.\n`!radio estado` — emisora y estado.\n`!radio off` — desactiva la radio y conserva la cola.\n`!skip` — siguiente canción.\n`!stop` — desactiva la radio, vacía la cola y desconecta.\nSpotify busca una coincidencia en YouTube; solo canciones individuales. Sin radio, me desconecto tras 2 minutos sin música.")
 
 
 @bot.event

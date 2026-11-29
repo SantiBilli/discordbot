@@ -32,7 +32,8 @@ flowchart LR
 ## Playback lifecycle
 
 Each server has a player and an independent queue. Pending tracks take priority
-over configured radio. When no tracks remain, the player returns to radio. With
+over configured radio. Selecting a station explicitly replaces the current song
+and drops requests made before that command. When no tracks remain, the player returns to radio. With
 neither tracks nor radio, it disconnects after the idle timeout.
 
 Radio recovery refreshes the stream URL and uses an interruptible retry wait.

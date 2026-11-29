@@ -116,7 +116,7 @@ español; los comandos funcionan con cualquiera de las versiones de la documenta
 | Comando | Comportamiento |
 | --- | --- |
 | `!play <título o enlace>` | Busca una canción por nombre o reproduce un enlace individual de YouTube o Spotify. También podés usar `!p`. |
-| `!radio <enlace de emisora de Radio Garden>` | Activa o cambia la emisora de fondo y conserva las canciones. |
+| `!radio <enlace de emisora de Radio Garden>` | Pasa a la emisora, corta la canción en curso y vacía los pedidos anteriores. |
 | `!radio estado` o `!radio` | Muestra la emisora y el estado de reproducción o recuperación. |
 | `!radio off` | Desactiva la radio y conserva la cola. |
 | `!skip` | Salta una canción, incluso durante su búsqueda. No salta la radio continua. |
