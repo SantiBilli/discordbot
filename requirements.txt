@@ -1,6 +1,6 @@
 discord.py[voice]==2.7.1
 # discord.py 2.7.1 relies on the automatic voice key transitions in davey 0.1.x.
 davey==0.1.7
-yt-dlp[default]>=2026.2.4
+yt-dlp[default]>=2026.11.23
 python-dotenv>=1.0,<2
 aiohttp>=3.9,<4
