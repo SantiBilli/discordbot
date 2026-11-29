@@ -2,13 +2,12 @@ import asyncio
 import contextlib
 import logging
 import os
-import subprocess
 
 import discord
 from discord.ext import commands
 from dotenv import load_dotenv
 
-from media import normalize_link, resolve
+from media import parse_track, resolve
 from nickname import NicknameManager
 from radio import get_station, normalize_radio_link, resolve_stream
 from state import NicknameStore, RadioStore
@@ -173,8 +172,9 @@ class Player:
             if live:
                 before += " -reconnect_at_eof 1 -reconnect_on_network_error 1 -reconnect_on_http_error 5xx"
                 before += " -protocol_whitelist http,https,tcp,tls,crypto"
-            source = discord.FFmpegPCMAudio(info["url"], before_options=before,
-                                           options="-vn -loglevel error", stderr=subprocess.DEVNULL)
+            with open(os.devnull, "wb") as stderr:
+                source = discord.FFmpegPCMAudio(info["url"], before_options=before,
+                                               options="-vn -loglevel error", stderr=stderr)
             voice.play(source, after=after)
             nicknames.show(self.guild, info.get("title"), radio=live)
             if live:
@@ -207,7 +207,7 @@ class Player:
         except Exception as error:
             # Do not expose signed stream URLs or credentials in chat/logs.
             log.warning("Playback failed: %s", type(error).__name__)
-            await self.announce(channel, "⚠️ No pude reproducir esa canción. Puede estar restringida o YouTube estar bloqueando la IP del VPS. Probá otro enlace; sigo con la cola.")
+            await self.announce(channel, "⚠️ No pude reproducir esa canción. Probá con el título y el artista, o con otro enlace. Sigo con la cola.")
 
     async def play_radio(self, config):
         delay = RADIO_RETRY_INITIAL
@@ -316,9 +316,9 @@ def check_permissions(channel, guild):
 @bot.command(name="p", aliases=["play"])
 @commands.guild_only()
 @commands.cooldown(1, 3, commands.BucketType.user)
-async def play_command(ctx, *, link: str):
+async def play_command(ctx, *, query: str):
     """Enqueue a track; extraction happens in the player, so stop remains responsive."""
-    _, link = normalize_link(link)
+    _, query = parse_track(query)
     async with locks.setdefault(ctx.guild.id, asyncio.Lock()):
         channel = author_channel(ctx)
         player = players.get(ctx.guild.id)
@@ -338,7 +338,7 @@ async def play_command(ctx, *, link: str):
         if player.queue.full():
             await ctx.send("La cola está llena (50 canciones). Esperá o usá !skip.")
             return
-        player.enqueue(link, ctx.channel)
+        player.enqueue(query, ctx.channel)
         await ctx.send("🎧 Agregada a la cola. Buscando audio…" if not player.current else "🎧 Agregada a la cola.")
 
 
@@ -426,7 +426,7 @@ async def stop_command(ctx):
 
 @bot.command(name="help", aliases=["ayuda"])
 async def help_command(ctx):
-    await ctx.send("🎧 **AstraMusic**\n`!p <link>` — reproduce o agrega a la cola (YouTube/Spotify).\n`!radio <enlace de Radio Garden>` — radio 24/7 de fondo; vuelve al terminar la cola.\n`!radio estado` — emisora y estado.\n`!radio off` — desactiva la radio y conserva la cola.\n`!skip` — siguiente canción.\n`!stop` — desactiva la radio, vacía la cola y desconecta.\nSpotify busca una coincidencia en YouTube; solo canciones individuales. Sin radio, me desconecto tras 2 minutos sin música.")
+    await ctx.send("🎧 **AstraMusic**\n`!play <título o enlace>` (alias `!p`) — busca una canción por nombre o reproduce un enlace de YouTube o Spotify. Ejemplo: `!play De música ligera`.\n`!radio <enlace de Radio Garden>` — radio 24/7 de fondo; vuelve al terminar la cola.\n`!radio estado` — emisora y estado.\n`!radio off` — desactiva la radio y conserva la cola.\n`!skip` — siguiente canción.\n`!stop` — desactiva la radio, vacía la cola y desconecta.\nSpotify busca una coincidencia en YouTube; solo canciones individuales. Sin radio, me desconecto tras 2 minutos sin música.")
 
 
 @bot.event
@@ -498,7 +498,7 @@ async def on_command_error(ctx, error):
         return
     original = getattr(error, "original", error)
     if isinstance(original, commands.MissingRequiredArgument):
-        message = "Uso: `!p <link de YouTube o Spotify>` o `!radio <enlace de Radio Garden>`."
+        message = "Usá `!play <nombre de canción o enlace de YouTube o Spotify>`."
     elif isinstance(original, commands.CommandOnCooldown):
         message = "Esperá unos segundos antes de agregar otra canción."
     elif isinstance(original, commands.NoPrivateMessage):

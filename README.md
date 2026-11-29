@@ -107,13 +107,16 @@ either documentation language.
 
 | Command | Behavior |
 | --- | --- |
-| `!p <YouTube or Spotify track URL>` | Play a track or add it to the queue. Alias: `!play`. |
+| `!play <title or link>` | Search for a song by name or play an individual YouTube or Spotify track link. You can also use `!p`. |
 | `!radio <Radio Garden station URL>` | Enable radio or change the background station while keeping queued songs. |
 | `!radio estado` or `!radio` | Show the station and playback/recovery status. |
 | `!radio off` | Disable radio and keep the music queue. |
 | `!skip` | Skip a song, including one still being resolved. Continuous radio cannot be skipped. |
 | `!stop` | Disable radio, clear the queue, and disconnect. |
 | `!help` | Show available commands. Alias: `!ayuda`. |
+
+For example, enter `!play Billie Jean`. If several songs share a title,
+include the artist, as in `!play Hello Adele`.
 
 Use a station share link in the format `https://radio.garden/listen/name/ID`.
 Radio Garden `/visit/` links point to cities and are not accepted.
@@ -149,8 +152,8 @@ needed; Discord voice requires outbound network connectivity.
 
 ## Limitations
 
-- Spotify links provide public track metadata through oEmbed; playback is a
-  YouTube search match, not audio from Spotify. Another recording may be selected.
+- For Spotify links, the bot reads the title and available artist credits.
+  It looks for the recording on YouTube Music, then YouTube if needed. It may select another version.
   Albums, playlists, and Spotify short links are unsupported.
 - YouTube playback supports individual non-live videos. Provider restrictions,
   regional blocks, and unavailable videos can prevent playback.

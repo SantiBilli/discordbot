@@ -115,13 +115,16 @@ español; los comandos funcionan con cualquiera de las versiones de la documenta
 
 | Comando | Comportamiento |
 | --- | --- |
-| `!p <enlace de YouTube o canción de Spotify>` | Reproduce o agrega a la cola. Alias: `!play`. |
+| `!play <título o enlace>` | Busca una canción por nombre o reproduce un enlace individual de YouTube o Spotify. También podés usar `!p`. |
 | `!radio <enlace de emisora de Radio Garden>` | Activa o cambia la emisora de fondo y conserva las canciones. |
 | `!radio estado` o `!radio` | Muestra la emisora y el estado de reproducción o recuperación. |
 | `!radio off` | Desactiva la radio y conserva la cola. |
 | `!skip` | Salta una canción, incluso durante su búsqueda. No salta la radio continua. |
 | `!stop` | Desactiva la radio, vacía la cola y desconecta. |
 | `!help` | Muestra los comandos. Alias: `!ayuda`. |
+
+Por ejemplo, escribí `!play De música ligera`. Si varias canciones comparten
+nombre, incluí el artista, como en `!play Hello Adele`.
 
 Usá un enlace de emisora con formato `https://radio.garden/listen/nombre/ID`.
 Los enlaces `/visit/` de Radio Garden corresponden a ciudades y no se aceptan.
@@ -157,8 +160,8 @@ dominio ni reverse proxy; Discord necesita conectividad saliente para voz.
 
 ## Limitaciones
 
-- Spotify aporta metadatos públicos mediante oEmbed; la reproducción es una
-  coincidencia buscada en YouTube, no audio de Spotify. Puede elegir otra grabación.
+- Con enlaces de Spotify, el bot lee el título y el artista cuando está disponible.
+  Busca la grabación en YouTube Music y luego en YouTube si hace falta. Puede elegir otra versión.
   No admite álbumes, playlists ni enlaces cortos de Spotify.
 - YouTube admite videos individuales que no sean transmisiones en vivo. Las
   restricciones del proveedor, bloqueos regionales y videos caídos pueden impedir la reproducción.
