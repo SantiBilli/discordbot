@@ -3,4 +3,4 @@ discord.py[voice]==2.7.1
 davey==0.1.7
 yt-dlp[default]>=2026.2.4
 python-dotenv>=1.0,<2
-aiohttp>=3.9,<4
+aiohttp>=3.14.5,<4
