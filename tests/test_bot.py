@@ -7,7 +7,9 @@ from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import bot
 import yt_dlp
-from media import extract, normalize_link, parse_track, resolve
+from media import PlaylistBatch, extract, normalize_link, parse_track, read_playlist, resolve
+
+LIST_URL = "https://www.youtube.com/playlist?list=PL123456789012"
 
 
 class LinkTests(unittest.TestCase):
@@ -21,7 +23,30 @@ class LinkTests(unittest.TestCase):
                 self.assertEqual(normalize_link(f"https://open.spotify.com/{locale}/track/1234567890123456789012?si=test"),
                                  ("spotify", "https://open.spotify.com/track/1234567890123456789012"))
 
-    def test_reject_untrusted_urls_and_playlists(self):
+    def test_playlist_links(self):
+        self.assertEqual(parse_track("< https://music.youtube.com/playlist?list=PL123456789012&si=abc >"),
+                         ("playlist", LIST_URL))
+        with self.assertRaisesRegex(ValueError, "transferila a YouTube Music"):
+            parse_track("https://open.spotify.com/intl-es-419/playlist/1234567890123456789012?si=test")
+        with self.assertRaisesRegex(ValueError, "Mix"):
+            parse_track("https://www.youtube.com/playlist?list=RDabcdefghijk")
+
+    def test_playlist_lists_ids_in_order_up_to_capacity(self):
+        entries = [None, {"id": "aaaaaaaaaaa", "title": "[Deleted video]"},
+                   {"id": "aaaaaaaaaaa", "live_status": "is_live"},
+                   {"id": "bbbbbbbbbbb"}, {"id": "bbbbbbbbbbb"}, {"id": "ccccccccccc"}]
+        def videos():
+            yield from entries
+            self.fail("Fetched beyond the available space and lookahead")
+
+        with patch("media.yt_dlp.YoutubeDL") as ydl:
+            lookup = ydl.return_value.__enter__.return_value.extract_info
+            lookup.return_value = {"_type": "playlist", "entries": videos(), "playlist_count": 12}
+            batch = read_playlist(LIST_URL, 2, threading.Event())
+            self.assertEqual(batch, PlaylistBatch(["https://www.youtube.com/watch?v=bbbbbbbbbbb"] * 2, 3, 7))
+            lookup.assert_called_once_with(LIST_URL, download=False, process=False)
+
+    def test_reject_untrusted_urls_and_invalid_playlists(self):
         for link in ["<<http://localhost>>", "https://youtube.com.evil.test/watch?v=dQw4w9WgXcQ", "<file:///etc/passwd>", "https://youtube.com/playlist?list=test", "https://open.spotify.com/album/123", "https://user@youtube.com/watch?v=dQw4w9WgXcQ"]:
             with self.subTest(link=link), self.assertRaises(ValueError):
                 parse_track(link)
@@ -162,8 +187,8 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.Event().wait()
 
         with patch.object(bot, "resolve", side_effect=fake_resolve):
-            self.player.queue.put_nowait(("first", self.channel))
-            self.player.queue.put_nowait(("second", self.channel))
+            self.player.enqueue("first", self.channel)
+            self.player.enqueue("second", self.channel)
             await self.wait_for(lambda: calls == ["first"])
             self.player.current.cancel()
             await self.wait_for(lambda: calls == ["first", "second"])
@@ -176,8 +201,8 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.Event().wait()
 
         with patch.object(bot, "resolve", side_effect=fake_resolve):
-            self.player.queue.put_nowait(("first", self.channel))
-            self.player.queue.put_nowait(("second", self.channel))
+            self.player.enqueue("first", self.channel)
+            self.player.enqueue("second", self.channel)
             await asyncio.wait_for(started.wait(), 2)
             await asyncio.wait_for(self.player.close(), 2)
             self.assertTrue(self.player.worker.done())
@@ -186,8 +211,8 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_failed_track_does_not_block_next(self):
         with patch.object(bot, "resolve", side_effect=ValueError("unavailable")) as resolver:
-            self.player.queue.put_nowait(("first", self.channel))
-            self.player.queue.put_nowait(("second", self.channel))
+            self.player.enqueue("first", self.channel)
+            self.player.enqueue("second", self.channel)
             await asyncio.wait_for(self.player.queue.join(), 2)
             self.assertEqual(resolver.await_count, 2)
 
@@ -195,8 +220,8 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
         info = {"title": "Song", "url": "https://example.test/audio"}
         self.voice.play.side_effect = lambda source, after: after(None)
         with patch.object(bot, "resolve", new=AsyncMock(return_value=info)), patch.object(bot, "SongAudio") as audio:
-            self.player.queue.put_nowait(("first", self.channel))
-            self.player.queue.put_nowait(("second", self.channel))
+            self.player.enqueue("first", self.channel)
+            self.player.enqueue("second", self.channel)
             await asyncio.wait_for(self.player.queue.join(), 2)
             self.assertEqual(self.voice.play.call_count, 2)
             self.assertEqual(audio.return_value.cleanup.call_count, 2)
@@ -211,6 +236,47 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(self.player.queue.join(), 2)
             self.voice.play.assert_not_called()
             self.assertIn("No pude reproducir", self.channel.send.await_args.args[0])
+
+    async def test_playlist_then_song_preserves_submission_order(self):
+        ctx = SimpleNamespace(guild=self.guild, channel=self.channel, send=AsyncMock())
+        reading, release = asyncio.Event(), asyncio.Event()
+
+        async def load(url, limit):
+            reading.set()
+            await release.wait()
+            return PlaylistBatch(["first", "second"])
+
+        with patch.object(bot, "author_channel"), patch.object(bot, "load_playlist", side_effect=load), \
+                patch.object(bot, "resolve", new_callable=AsyncMock) as resolve, \
+                patch.object(self.player, "audio", new_callable=AsyncMock):
+            playlist = asyncio.create_task(bot.play_command.callback(ctx, query=LIST_URL))
+            await asyncio.wait_for(reading.wait(), 1)
+            song = asyncio.create_task(bot.play_command.callback(ctx, query="last"))
+            await asyncio.sleep(0)
+            release.set()
+            await asyncio.gather(playlist, song)
+            await asyncio.wait_for(self.player.queue.join(), 1)
+            self.assertEqual(resolve.await_args_list, [call("first"), call("second"), call("last")])
+
+    async def test_playlist_fills_remaining_slots_and_full_queue_skips_lookup(self):
+        ctx = SimpleNamespace(guild=self.guild, channel=self.channel, send=AsyncMock())
+        with patch.object(bot, "author_channel"), patch.object(bot, "resolve", side_effect=lambda _: None) as resolve, \
+                patch.object(self.player, "audio", side_effect=self.hold_audio), \
+                patch.object(bot, "load_playlist", return_value=PlaylistBatch(["song"] * 5, 0, 15)) as load:
+            self.player.enqueue("current", self.channel)
+            await self.wait_for(lambda: resolve.called)
+            for i in range(45):
+                self.player.enqueue(str(i), self.channel)
+            await bot.play_command.callback(ctx, query=LIST_URL)
+            load.assert_awaited_once_with(LIST_URL, 5)
+            self.assertIn("15 entradas fuera", ctx.send.await_args.args[0])
+            self.assertEqual(self.player.queue.qsize(), 50)
+            await bot.play_command.callback(ctx, query=LIST_URL)
+            load.assert_awaited_once()
+            self.assertIn("llena", ctx.send.await_args.args[0])
+
+    async def hold_audio(self, *_):
+        await asyncio.Event().wait()
 
     def test_first_decoded_frame_reaches_discord_exactly_once(self):
         with patch.object(bot.discord.FFmpegPCMAudio, "_spawn_process"), \

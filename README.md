@@ -107,7 +107,8 @@ either documentation language.
 
 | Command | Behavior |
 | --- | --- |
-| `!play <title or link>` | Search for a song by name or play an individual YouTube or Spotify track link. You can also use `!p`. |
+| `!p <title or link>` or `!play` | Search for a song by name or queue a YouTube video, a YouTube playlist, or a Spotify track. |
+| `!shuffle` | Shuffle the pending songs once. The current song keeps playing and new requests go to the end. |
 | `!radio <Radio Garden station URL>` | Switch to the station, stop the current song, and clear earlier requests. |
 | `!radio estado` or `!radio` | Show the station and playback/recovery status. |
 | `!radio off` | Disable radio and keep the music queue. |
@@ -117,6 +118,11 @@ either documentation language.
 
 For example, enter `!play Billie Jean`. If several songs share a title,
 include the artist, as in `!play Hello Adele`.
+
+Paste a `youtube.com/playlist?list=…` or YouTube Music playlist link to queue its
+tracks. A `watch?v=…&list=…` link queues the selected video. Each server holds up to
+50 pending songs. The bot reports how many it added and keeps the radio playing
+until the first available song has audio ready.
 
 Use a station share link in the format `https://radio.garden/listen/name/ID`.
 Radio Garden `/visit/` links point to cities and are not accepted.
@@ -154,8 +160,10 @@ needed; Discord voice requires outbound network connectivity.
 
 - For Spotify links, the bot reads the title and available artist credits.
   It looks for the recording on YouTube Music, then YouTube if needed. It may select another version.
-  Albums, playlists, and Spotify short links are unsupported.
-- YouTube playback supports individual non-live videos. Provider restrictions,
+  To use a Spotify playlist, transfer it to YouTube Music and paste the resulting link.
+  Albums and Spotify short links are unsupported.
+- YouTube playback supports videos and playlists accessible by link. Automatic
+  mixes, live streams and private playlists are unsupported. Provider restrictions,
   regional blocks, and unavailable videos can prevent playback.
 - Radio Garden uses public endpoints without an official documented API contract.
   Changes upstream may require an update to the resolver.

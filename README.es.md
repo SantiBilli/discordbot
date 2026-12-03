@@ -115,7 +115,8 @@ español; los comandos funcionan con cualquiera de las versiones de la documenta
 
 | Comando | Comportamiento |
 | --- | --- |
-| `!play <título o enlace>` | Busca una canción por nombre o reproduce un enlace individual de YouTube o Spotify. También podés usar `!p`. |
+| `!p <título o enlace>` o `!play` | Busca una canción por nombre o agrega un video, una playlist de YouTube o una canción de Spotify. |
+| `!shuffle` | Mezcla una vez las canciones pendientes. El tema actual sigue sonando y los pedidos nuevos van al final. |
 | `!radio <enlace de emisora de Radio Garden>` | Pasa a la emisora, corta la canción en curso y vacía los pedidos anteriores. |
 | `!radio estado` o `!radio` | Muestra la emisora y el estado de reproducción o recuperación. |
 | `!radio off` | Desactiva la radio y conserva la cola. |
@@ -125,6 +126,11 @@ español; los comandos funcionan con cualquiera de las versiones de la documenta
 
 Por ejemplo, escribí `!play De música ligera`. Si varias canciones comparten
 nombre, incluí el artista, como en `!play Hello Adele`.
+
+Para pedir una lista, pegá el enlace `youtube.com/playlist?list=…` o el de YouTube Music.
+Un enlace `watch?v=…&list=…` pide el video que estás viendo. Entran hasta 50 temas
+pendientes por servidor. El bot avisa cuántos agregó y la radio sigue sonando
+hasta que esté listo el audio de la primera canción disponible.
 
 Usá un enlace de emisora con formato `https://radio.garden/listen/nombre/ID`.
 Los enlaces `/visit/` de Radio Garden corresponden a ciudades y no se aceptan.
@@ -162,8 +168,10 @@ dominio ni reverse proxy; Discord necesita conectividad saliente para voz.
 
 - Con enlaces de Spotify, el bot lee el título y el artista cuando está disponible.
   Busca la grabación en YouTube Music y luego en YouTube si hace falta. Puede elegir otra versión.
-  No admite álbumes, playlists ni enlaces cortos de Spotify.
-- YouTube admite videos individuales que no sean transmisiones en vivo. Las
+  Para usar una playlist de Spotify, transferila a YouTube Music y pegá el enlace resultante.
+  Los álbumes y enlaces cortos de Spotify quedan fuera del alcance.
+- YouTube admite videos y playlists accesibles por enlace. Los Mixes automáticos, las
+  transmisiones en vivo y las listas privadas quedan fuera del alcance. Las
   restricciones del proveedor, bloqueos regionales y videos caídos pueden impedir la reproducción.
 - Radio Garden utiliza endpoints públicos sin un contrato oficial de API
   documentado. Los cambios del proveedor pueden requerir actualizar el resolver.

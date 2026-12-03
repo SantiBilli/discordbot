@@ -2,12 +2,14 @@ import asyncio
 import contextlib
 import logging
 import os
+import random
+from itertools import count
 
 import discord
 from discord.ext import commands
 from dotenv import load_dotenv
 
-from media import parse_track, resolve
+from media import load_playlist, parse_track, resolve
 from nickname import NicknameManager
 from radio import get_station, normalize_radio_link, resolve_stream
 from state import NicknameStore, RadioStore
@@ -21,6 +23,10 @@ bot = commands.Bot(command_prefix="!", intents=intents, help_command=None,
                    allowed_mentions=discord.AllowedMentions.none())
 players = {}
 locks = {}
+admission_locks = {}
+pending_requests = {}
+request_order = count(1)
+QUEUE_LIMIT = 50
 radio_requests = {}
 radio_store = RadioStore(os.getenv("RADIO_STATE_FILE", "data/radio.json"))
 try:
@@ -33,6 +39,13 @@ IDLE_TIMEOUT = 120
 RADIO_RETRY_INITIAL = 5
 RADIO_RETRY_MAX = 60
 VOICE_CHECK_INTERVAL = 5
+
+
+def cancel_requests(guild_id, through):
+    pending = pending_requests.get(guild_id, {})
+    for order in list(pending):
+        if order <= through:
+            pending.pop(order).cancel()
 
 
 def forget_removed_radio(guild_id):
@@ -65,6 +78,7 @@ class RadioVoiceClient(discord.VoiceClient):
         saved = True
         async with locks.setdefault(self.guild.id, asyncio.Lock()):
             if players.get(self.guild.id) is player:
+                cancel_requests(self.guild.id, next(request_order))
                 saved = forget_removed_radio(self.guild.id)
                 players.pop(self.guild.id, None)
                 player.radio = None
@@ -85,25 +99,21 @@ class PlaybackQueue(asyncio.Queue):
     def __init__(self, wake, **kwargs):
         super().__init__(**kwargs)
         self.wake = wake
-        self.last_dequeued = 0
-
-    @property
-    def last_enqueued(self):
-        return self.last_dequeued + self.qsize()
 
     def put_nowait(self, item):
         super().put_nowait(item)
         self.wake.set()
 
-    def get_nowait(self):
-        item = super().get_nowait()
-        self.last_dequeued += 1
-        return item
+    def shuffle(self):
+        random.shuffle(self._queue)
 
-    def discard_through(self, position):
-        while self.last_dequeued < position:
-            self.get_nowait()
-            self.task_done()
+    def discard_through(self, order):
+        for _ in range(self.qsize()):
+            if self._queue[0][0] <= order:
+                self.get_nowait()
+                self.task_done()
+            else:
+                self._queue.rotate(-1)
 
 
 class SongAudio(discord.FFmpegPCMAudio):
@@ -129,9 +139,11 @@ class Player:
         self.guild = guild
         self.voice = voice
         self.wake = asyncio.Event()
-        self.queue = PlaybackQueue(self.wake, maxsize=50)
+        self.queue = PlaybackQueue(self.wake, maxsize=QUEUE_LIMIT)
         self.current = None
         self.current_kind = None
+        self.current_order = 0
+        self.radio_task = None
         self.closing = False
         self.reconnecting = False
         self.radio = radio
@@ -145,13 +157,18 @@ class Player:
                 await channel.send(text)
 
     def interrupt_radio(self):
-        if self.current_kind == "radio" and self.current and not self.current.done():
-            self.current.cancel()
+        if self.radio_task:
+            self.radio_task.cancel()
         self.wake.set()
 
-    def enqueue(self, link, channel):
-        self.queue.put_nowait((link, channel))
-        self.interrupt_radio()
+    async def stop_radio_audio(self):
+        if self.radio_task:
+            self.radio_task.cancel()
+            await asyncio.gather(self.radio_task, return_exceptions=True)
+            self.radio_task = None
+
+    def enqueue(self, link, channel, *, order=None):
+        self.queue.put_nowait((next(request_order) if order is None else order, link, channel))
 
     def disable_radio(self):
         self.radio = None
@@ -162,9 +179,10 @@ class Player:
     def switch_to_radio(self, config, channel, replace_through):
         self.radio = config
         self.radio_channel = channel
-        keep_current_song = self.current_kind == "track" and self.queue.last_dequeued > replace_through
+        keep_current_song = self.current_kind == "track" and self.current_order > replace_through
         self.radio_status = "pausada por canciones" if keep_current_song else "conectando"
         self.queue.discard_through(replace_through)
+        self.interrupt_radio()
         if self.current and not keep_current_song:
             self.current.cancel()
         self.wake.set()
@@ -198,6 +216,7 @@ class Player:
 
     async def audio(self, info, channel=None, *, live=False):
         source = None
+        playing = False
         voice = self.voice
         try:
             if not voice or not voice.is_connected():
@@ -221,7 +240,11 @@ class Player:
                                      options="-vn -loglevel error", stderr=stderr)
             if not live:
                 await asyncio.wait_for(asyncio.to_thread(source.prepare), timeout=25)
+                await self.stop_radio_audio()
+                if self.radio:
+                    self.radio_status = "pausada por canciones"
             voice.play(source, after=after)
+            playing = True
             nicknames.show(self.guild, info.get("title"), radio=live)
             if live:
                 self.radio_status = "sonando"
@@ -237,14 +260,15 @@ class Player:
             if errors:
                 raise errors[0]
         finally:
-            if voice:
+            if playing:
                 voice.stop()
             if source:
                 source.cleanup()
 
     async def play(self, link, channel):
         try:
-            nicknames.show(self.guild, "Buscando audio…")
+            if not self.radio_task:
+                nicknames.show(self.guild, "Buscando audio…")
             info = await resolve(link)
             await self.ensure_voice()
             await self.audio(info, channel)
@@ -285,17 +309,22 @@ class Player:
         try:
             while not self.closing:
                 self.wake.clear()
-                queued = False
+                if self.radio_task and (self.radio_task.done() or self.radio_task.cancelling()):
+                    await self.stop_radio_audio()
                 if not self.queue.empty():
-                    item = self.queue.get_nowait()
-                    queued = True
+                    self.current_order, link, channel = self.queue.get_nowait()
                     self.current_kind = "track"
-                    if self.radio:
-                        self.radio_status = "pausada por canciones"
-                    self.current = asyncio.create_task(self.play(*item))
+                    self.current = asyncio.create_task(self.play(link, channel))
                 elif self.radio:
+                    if not self.radio_task:
+                        self.radio_task = asyncio.create_task(self.play_radio(dict(self.radio)))
+                        self.radio_task.add_done_callback(lambda _: self.wake.set())
                     self.current_kind = "radio"
-                    self.current = asyncio.create_task(self.play_radio(dict(self.radio)))
+                    self.current = self.radio_task
+                    await self.wake.wait()
+                    self.current = None
+                    self.current_kind = None
+                    continue
                 else:
                     nicknames.restore(self.guild)
                     try:
@@ -319,9 +348,9 @@ class Player:
                 finally:
                     self.current = None
                     self.current_kind = None
-                    if queued:
-                        self.queue.task_done()
+                    self.queue.task_done()
         finally:
+            await self.stop_radio_audio()
             if self.voice:
                 self.voice.stop()
             nicknames.restore(self.guild)
@@ -331,7 +360,7 @@ class Player:
         self.worker.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await self.worker
-        self.queue.discard_through(self.queue.last_enqueued)
+        self.queue.discard_through(next(request_order))
         if disconnect and self.voice:
             await self.voice.disconnect(force=True)
 
@@ -357,13 +386,20 @@ def check_permissions(channel, guild):
         raise commands.CheckFailure("Necesito permisos Conectar y Hablar en ese canal.")
 
 
-@bot.command(name="p", aliases=["play"])
-@commands.guild_only()
-@commands.cooldown(1, 3, commands.BucketType.user)
-async def play_command(ctx, *, query: str):
-    """Enqueue a track; extraction happens in the player, so stop remains responsive."""
-    _, query = parse_track(query)
-    async with locks.setdefault(ctx.guild.id, asyncio.Lock()):
+async def admit_request(ctx, kind, query, order):
+    guild_lock = locks.setdefault(ctx.guild.id, asyncio.Lock())
+    async with guild_lock:
+        author_channel(ctx)
+        player = players.get(ctx.guild.id)
+        room = QUEUE_LIMIT - (player.queue.qsize() if player else 0)
+    if room == 0:
+        return "La cola está llena (50 canciones). Esperá o usá !skip."
+
+    batch = await load_playlist(query, room) if kind == "playlist" else None
+    if batch and not batch.tracks:
+        return "La playlist está vacía o no tiene videos disponibles para reproducir."
+
+    async with guild_lock:
         channel = author_channel(ctx)
         player = players.get(ctx.guild.id)
         if player and not player.radio and (not player.voice or not player.voice.is_connected()):
@@ -379,11 +415,65 @@ async def play_command(ctx, *, query: str):
                     await ctx.voice_client.disconnect(force=True)
                 raise
             player = players[ctx.guild.id] = Player(ctx.guild, voice)
-        if player.queue.full():
-            await ctx.send("La cola está llena (50 canciones). Esperá o usá !skip.")
-            return
-        player.enqueue(query, ctx.channel)
-        await ctx.send("🎧 Agregada a la cola. Buscando audio…" if not player.current else "🎧 Agregada a la cola.")
+        if batch:
+            for link in batch.tracks:
+                player.enqueue(link, ctx.channel, order=order)
+            added = "un tema" if len(batch.tracks) == 1 else f"{len(batch.tracks)} temas"
+            message = f"🎧 Agregué {added} de la playlist."
+            if batch.unavailable == 1:
+                message += " Omití una entrada no disponible."
+            elif batch.unavailable:
+                message += f" Omití {batch.unavailable} entradas no disponibles."
+            if batch.remaining is None:
+                message += " Hay más entradas que no entraron en el cupo disponible."
+            elif batch.remaining == 1:
+                message += " Quedó una entrada fuera por el límite de la cola."
+            elif batch.remaining:
+                message += f" Quedaron {batch.remaining} entradas fuera por el límite de la cola."
+            return message
+        player.enqueue(query, ctx.channel, order=order)
+        return "🎧 Agregada a la cola. Buscando audio…" if not player.current else "🎧 Agregada a la cola."
+
+
+@bot.command(name="p", aliases=["play"])
+@commands.guild_only()
+@commands.cooldown(1, 3, commands.BucketType.user)
+async def play_command(ctx, *, query: str):
+    kind, query = parse_track(query)
+    author_channel(ctx)
+    guild_id = ctx.guild.id
+    order = next(request_order)
+    pending = pending_requests.setdefault(guild_id, {})
+    pending[order] = asyncio.current_task()
+    try:
+        # Only other !p commands wait here. Radio, shuffle and stop stay responsive.
+        async with admission_locks.setdefault(guild_id, asyncio.Lock()):
+            message = await admit_request(ctx, kind, query, order)
+    except asyncio.CancelledError:
+        if order in pending:
+            raise
+        return
+    finally:
+        pending.pop(order, None)
+        if not pending and pending_requests.get(guild_id) is pending:
+            pending_requests.pop(guild_id, None)
+            admission_locks.pop(guild_id, None)
+    await ctx.send(message)
+
+
+@bot.command(name="shuffle")
+@commands.guild_only()
+async def shuffle_command(ctx):
+    async with locks.setdefault(ctx.guild.id, asyncio.Lock()):
+        author_channel(ctx)
+        player = players.get(ctx.guild.id)
+        size = player.queue.qsize() if player else 0
+        if size < 2:
+            message = "Necesito al menos dos canciones pendientes para mezclar la cola."
+        else:
+            player.queue.shuffle()
+            message = f"🔀 Mezclé las {size} canciones pendientes."
+    await ctx.send(message)
 
 
 @bot.command(name="radio")
@@ -419,8 +509,7 @@ async def radio_command(ctx, *, value: str = "estado"):
         check_permissions(voice_channel, ctx.guild)
         request = radio_requests[ctx.guild.id] = radio_requests.get(ctx.guild.id, 0) + 1
         # A song requested while the station lookup runs belongs to the new queue.
-        previous_player = players.get(ctx.guild.id)
-        replace_through = previous_player.queue.last_enqueued if previous_player else 0
+        replace_through = next(request_order)
     station = await get_station(link)
     async with locks.setdefault(ctx.guild.id, asyncio.Lock()):
         if radio_requests.get(ctx.guild.id) != request:
@@ -430,9 +519,10 @@ async def radio_command(ctx, *, value: str = "estado"):
         check_permissions(voice_channel, ctx.guild)
         config = {**station, "voice_channel_id": voice_channel.id, "text_channel_id": ctx.channel.id}
         radio_store.set(ctx.guild.id, config)
+        cancel_requests(ctx.guild.id, replace_through)
         player = players.get(ctx.guild.id)
         if player:
-            player.switch_to_radio(config, ctx.channel, replace_through if player is previous_player else 0)
+            player.switch_to_radio(config, ctx.channel, replace_through)
         else:
             players[ctx.guild.id] = Player(ctx.guild, ctx.voice_client, radio=config, radio_channel=ctx.channel)
         title = discord.utils.escape_markdown(station["title"])
@@ -462,6 +552,7 @@ async def stop_command(ctx):
         author_channel(ctx)
         radio_requests[ctx.guild.id] = radio_requests.get(ctx.guild.id, 0) + 1
         radio_store.remove(ctx.guild.id)
+        cancel_requests(ctx.guild.id, next(request_order))
         player = players.pop(ctx.guild.id, None)
         if player:
             await player.close()
@@ -473,7 +564,16 @@ async def stop_command(ctx):
 
 @bot.command(name="help", aliases=["ayuda"])
 async def help_command(ctx):
-    await ctx.send("🎧 **AstraMusic**\n`!play <título o enlace>` (alias `!p`) — busca una canción por nombre o reproduce un enlace de YouTube o Spotify. Ejemplo: `!play De música ligera`.\n`!radio <enlace de Radio Garden>` — pasa a la emisora y vacía los pedidos anteriores. La radio vuelve al terminar las canciones nuevas.\n`!radio estado` — emisora y estado.\n`!radio off` — desactiva la radio y conserva la cola.\n`!skip` — siguiente canción.\n`!stop` — desactiva la radio, vacía la cola y desconecta.\nSpotify busca una coincidencia en YouTube; solo canciones individuales. Sin radio, me desconecto tras 2 minutos sin música.")
+    await ctx.send(
+        "🎧 **AstraMusic**\n"
+        "`!p <título o enlace>` (también `!play`) — canción por nombre, video o playlist de YouTube, "
+        "o canción de Spotify. Probá `!p De música ligera`. La cola admite 50 canciones pendientes.\n"
+        "`!shuffle` — mezcla una vez las canciones pendientes.\n"
+        "`!radio <enlace de Radio Garden>` — pasa a la emisora y vacía los pedidos anteriores.\n"
+        "`!radio estado` — emisora y estado.\n`!radio off` — desactiva la radio y conserva la cola.\n"
+        "`!skip` — siguiente canción.\n`!stop` — desactiva la radio, vacía la cola y desconecta.\n"
+        "Para playlists de Spotify, transferilas a YouTube Music y usá ese enlace."
+    )
 
 
 @bot.event
@@ -530,6 +630,7 @@ async def on_voice_state_update(member, before, after):
 @bot.event
 async def on_guild_remove(guild):
     async with locks.setdefault(guild.id, asyncio.Lock()):
+        cancel_requests(guild.id, next(request_order))
         radio_requests[guild.id] = radio_requests.get(guild.id, 0) + 1
         forget_removed_radio(guild.id)
         player = players.pop(guild.id, None)

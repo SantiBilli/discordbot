@@ -3,6 +3,7 @@ import json
 import socket
 import tempfile
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -13,9 +14,11 @@ import discord
 import bot
 import radio
 from state import RadioStore
+from media import PlaylistBatch
 
 LINK = "https://radio.garden/listen/test-radio/ABCD1234"
 CONFIG = {"link": LINK, "title": "Test Radio", "voice_channel_id": 456, "text_channel_id": 789}
+PLAYLIST = "https://www.youtube.com/playlist?list=PL123456789012"
 
 
 async def blocked_stream(link):
@@ -206,17 +209,26 @@ class RadioPlayerTests(unittest.IsolatedAsyncioTestCase):
             while not predicate():
                 await asyncio.sleep(0.001)
 
+    @contextmanager
+    def record_playback(self, calls, *, finish_songs=True):
+        def spawn(url, **kwargs):
+            return MagicMock(test_url=url)
+
+        def play(source, *, after):
+            calls.append(source.test_url)
+            if source.test_url != "radio" and finish_songs:
+                after(None)
+
+        self.voice.play.side_effect = play
+        with patch.object(bot.discord, "FFmpegPCMAudio", side_effect=spawn), patch.object(bot, "SongAudio", side_effect=spawn):
+            yield
+
     async def test_song_interrupts_radio_and_radio_returns_after_queue(self):
         calls = []
 
-        async def audio(_player, info, channel=None, *, live=False):
-            calls.append("radio" if live else info["title"])
-            if live:
-                await asyncio.Event().wait()
-
-        with patch.object(bot, "resolve_stream", new=AsyncMock(return_value="https://station.example/live")), \
-                patch.object(bot, "resolve", new=AsyncMock(side_effect=lambda link: {"title": link})), \
-                patch.object(bot.Player, "audio", new=audio):
+        with patch.object(bot, "resolve_stream", new=AsyncMock(return_value="radio")), \
+                patch.object(bot, "resolve", new=AsyncMock(side_effect=lambda link: {"title": link, "url": link})), \
+                self.record_playback(calls):
             player = self.player()
             await self.wait_for(lambda: calls == ["radio"])
             player.enqueue("first", self.text)
@@ -225,6 +237,101 @@ class RadioPlayerTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(player.queue.join(), 1)
             self.assertFalse(player.closing)
             self.voice.disconnect.assert_not_awaited()
+
+    async def test_failed_preparation_leaves_audible_radio_running(self):
+        with patch.object(bot, "resolve_stream", return_value="radio"), \
+                patch.object(bot, "resolve", return_value={"url": "song"}), \
+                patch.object(bot.discord, "FFmpegPCMAudio"), patch.object(bot, "SongAudio") as song:
+            player = self.player()
+            await self.wait_for(lambda: player.radio_status == "sonando")
+            song.return_value.prepare.side_effect = ValueError("empty audio")
+            player.enqueue("song", self.text)
+            await asyncio.wait_for(player.queue.join(), 1)
+            self.voice.play.assert_called_once()
+            self.voice.stop.assert_not_called()
+            self.assertEqual(player.radio_status, "sonando")
+            song.return_value.cleanup.assert_called_once()
+
+    async def test_empty_playlist_and_spotify_playlist_do_not_connect(self):
+        with patch.object(bot, "load_playlist", return_value=PlaylistBatch([], 2)) as load:
+            await bot.play_command.callback(self.ctx, query=PLAYLIST)
+            self.assertIn("vacía", self.text.send.await_args.args[0])
+            with self.assertRaisesRegex(ValueError, "YouTube Music"):
+                await bot.play_command.callback(self.ctx, query="https://open.spotify.com/playlist/1234567890123456789012")
+            load.assert_awaited_once()
+            self.voice_channel.connect.assert_not_awaited()
+            self.assertNotIn(self.guild.id, bot.players)
+
+    async def test_play_after_radio_off_uses_existing_voice(self):
+        calls = []
+        with patch.object(bot, "resolve_stream", return_value="radio"), \
+                patch.object(bot, "resolve", return_value={"title": "Master Blaster", "url": "song"}), \
+                self.record_playback(calls):
+            player = self.player()
+            await self.wait_for(lambda: calls == ["radio"])
+            await bot.radio_command.callback(self.ctx, value="off")
+            await bot.play_command.callback(self.ctx, query="Master Blaster")
+            await asyncio.wait_for(player.queue.join(), 1)
+            self.assertEqual(calls, ["radio", "song"])
+            self.assertIsNone(player.radio)
+            self.voice_channel.connect.assert_not_awaited()
+
+    async def test_stop_or_station_cancels_playlist_before_voice_connect(self):
+        for action in ("stop", "radio"):
+            with self.subTest(action=action), patch.object(bot, "load_playlist", side_effect=self.block_playlist) as load, \
+                    patch.object(bot, "get_station", return_value=CONFIG):
+                request = asyncio.create_task(bot.play_command.callback(self.ctx, query=PLAYLIST))
+                await self.wait_for(lambda: load.await_count == 1)
+                if action == "radio":
+                    await bot.radio_command.callback(self.ctx, value=LINK)
+                else:
+                    await bot.stop_command.callback(self.ctx)
+                await asyncio.wait_for(request, 1)
+                player = bot.players.get(self.guild.id)
+                self.assertTrue(player is None or player.queue.empty())
+                self.assertNotIn(self.guild.id, bot.pending_requests)
+                self.voice_channel.connect.assert_not_awaited()
+
+    async def block_playlist(self, url, limit):
+        await asyncio.Event().wait()
+
+    async def test_shuffle_during_station_lookup_keeps_only_new_requests(self):
+        release = asyncio.Event()
+        async def station(url):
+            await release.wait()
+            return CONFIG
+
+        with patch.object(bot, "get_station", side_effect=station) as lookup, \
+                patch.object(bot, "resolve", side_effect=blocked_stream) as resolve, \
+                patch.object(bot.random, "shuffle", side_effect=lambda items: items.reverse()):
+            player = self.player(radio_config=None)
+            await bot.play_command.callback(self.ctx, query="old current")
+            await self.wait_for(lambda: resolve.await_count == 1)
+            await bot.play_command.callback(self.ctx, query="old pending")
+            switching = asyncio.create_task(bot.radio_command.callback(self.ctx, value=LINK))
+            await self.wait_for(lambda: lookup.await_count == 1)
+            await bot.play_command.callback(self.ctx, query="new one")
+            await bot.play_command.callback(self.ctx, query="new two")
+            current = player.current
+            await bot.shuffle_command.callback(self.ctx)
+            self.assertIs(player.current, current)
+            release.set()
+            await asyncio.wait_for(switching, 1)
+            await self.wait_for(lambda: resolve.await_count == 2)
+            self.assertEqual(resolve.await_args.args, ("new two",))
+            await bot.skip_command.callback(self.ctx)
+            await self.wait_for(lambda: resolve.await_count == 3)
+            self.assertEqual(resolve.await_args.args, ("new one",))
+            self.assertTrue(player.queue.empty())
+
+    async def test_shuffle_requires_same_channel_and_two_pending(self):
+        player = self.player()
+        await bot.shuffle_command.callback(self.ctx)
+        self.assertIn("dos canciones pendientes", self.text.send.await_args.args[0])
+        self.ctx.author.voice.channel = SimpleNamespace(id=999)
+        with self.assertRaises(bot.commands.CheckFailure):
+            await bot.shuffle_command.callback(self.ctx)
+        self.assertTrue(player.queue.empty())
 
     async def test_retries_clean_eof_and_audio_failure_without_chat_spam(self):
         plays = []
@@ -251,15 +358,10 @@ class RadioPlayerTests(unittest.IsolatedAsyncioTestCase):
     async def test_music_interrupts_retry_wait_immediately(self):
         calls = []
 
-        async def audio(_player, info, channel=None, *, live=False):
-            calls.append("radio" if live else "song")
-            if live:
-                await asyncio.Event().wait()
-
         with patch.object(bot, "RADIO_RETRY_INITIAL", 60), \
-                patch.object(bot, "resolve_stream", new=AsyncMock(side_effect=[ConnectionError(), "https://station.example/live"])), \
-                patch.object(bot, "resolve", new=AsyncMock(return_value={"title": "Song"})), \
-                patch.object(bot.Player, "audio", new=audio):
+                patch.object(bot, "resolve_stream", new=AsyncMock(side_effect=[ConnectionError(), "radio"])), \
+                patch.object(bot, "resolve", new=AsyncMock(return_value={"title": "Song", "url": "song"})), \
+                self.record_playback(calls):
             player = self.player()
             await self.wait_for(lambda: player.radio_status == "reconectando")
             player.enqueue("song", self.text)
@@ -268,14 +370,10 @@ class RadioPlayerTests(unittest.IsolatedAsyncioTestCase):
     async def test_disabling_radio_keeps_pending_tracks_and_persistence_disabled(self):
         calls = []
 
-        async def audio(_player, info, channel=None, *, live=False):
-            calls.append("radio" if live else "song")
-            await asyncio.Event().wait()
-
         self.store.set(123, CONFIG)
-        with patch.object(bot, "resolve_stream", new=AsyncMock(return_value="https://station.example/live")), \
-                patch.object(bot, "resolve", new=AsyncMock(return_value={"title": "Song"})), \
-                patch.object(bot.Player, "audio", new=audio):
+        with patch.object(bot, "resolve_stream", new=AsyncMock(return_value="radio")), \
+                patch.object(bot, "resolve", new=AsyncMock(return_value={"title": "Song", "url": "song"})), \
+                self.record_playback(calls, finish_songs=False):
             player = self.player()
             await self.wait_for(lambda: calls == ["radio"])
             player.enqueue("first", self.text)
@@ -292,7 +390,7 @@ class RadioPlayerTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(bot, "resolve_stream", new=AsyncMock(side_effect=blocked_stream)) as resolver:
             player = self.player()
             await self.wait_for(lambda: resolver.await_count == 1)
-            player.queue.put_nowait(("pending", self.text))
+            player.enqueue("pending", self.text)
             await asyncio.wait_for(bot.stop_command.callback(self.ctx), 1)
             self.assertTrue(player.worker.done())
             self.assertTrue(player.queue.empty())
